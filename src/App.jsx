@@ -31,8 +31,87 @@ import ScoreboardScreen from './components/ScoreboardScreen';
 import LevelCompleteScreen from './components/LevelCompleteScreen';
 import GameOverScreen from './components/GameOverScreen';
 
+const ACTIVE_SESSION_KEY = 'sopa_active_session';
+
+function loadActiveSession() {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return null;
+
+    const validScreens = ['game', 'levelComplete', 'gameOver'];
+    if (!validScreens.includes(data.screen)) return null;
+
+    const validModes = ['traditional', 'elimination', 'sao'];
+    if (!validModes.includes(data.mode)) return null;
+
+    if (
+      !data.puzzle ||
+      !Array.isArray(data.puzzle.grid) ||
+      data.puzzle.grid.length === 0 ||
+      !Array.isArray(data.puzzle.placedWords) ||
+      data.puzzle.placedWords.length === 0
+    ) {
+      return null;
+    }
+
+    let safeScreen = data.screen;
+    const allFound = data.puzzle.placedWords.every((pw) => pw.found);
+
+    // Si el sistema cerró la app durante la animación de victoria (650ms), abrir en levelComplete
+    if (safeScreen === 'game' && allFound) {
+      safeScreen = 'levelComplete';
+    }
+    if (safeScreen === 'game' && data.mode === 'elimination' && (data.levelSeconds ?? 0) <= 0) {
+      safeScreen = 'gameOver';
+    }
+
+    return {
+      screen: safeScreen,
+      mode: data.mode,
+      levelIndex: Math.max(0, Number(data.levelIndex) || 0),
+      puzzle: data.puzzle,
+      hintsLeft: typeof data.hintsLeft === 'number' ? data.hintsLeft : 2,
+      combo: typeof data.combo === 'number' ? data.combo : 0,
+      statusBanner:
+        typeof data.statusBanner === 'string' && data.statusBanner
+          ? data.statusBanner
+          : 'Encuentra las palabras',
+      totalSeconds: Math.max(0, Number(data.totalSeconds) || 0),
+      levelSeconds: Math.max(0, Number(data.levelSeconds) || 0),
+      maxLevelSeconds: Math.max(0, Number(data.maxLevelSeconds) || 0),
+      hasRevived: Boolean(data.hasRevived)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveSession(session) {
+  try {
+    if (!session) {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      return;
+    }
+    localStorage.setItem(
+      ACTIVE_SESSION_KEY,
+      JSON.stringify({ ...session, savedAt: Date.now() })
+    );
+  } catch {}
+}
+
+function clearActiveSession() {
+  try {
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {}
+}
+
 export default function App() {
-  const [screen, setScreen] = useState('menu');
+  // Restauración instantánea (sin parpadear por el menú) si había una partida abierta
+  const [initialSession] = useState(() => loadActiveSession());
+
+  const [screen, setScreen] = useState(initialSession?.screen || 'menu');
 
   const [themeMode, setThemeMode] = useState(() => {
     try {
@@ -46,39 +125,46 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [isAppVisible, setIsAppVisible] = useState(
+    typeof document !== 'undefined' ? !document.hidden : true
+  );
   const firebaseRef = useRef(null);
   const [customDict, setCustomDict] = useState(null);
 
   const deferredPromptRef = useRef(null);
   const [canInstall, setCanInstall] = useState(false);
 
-  const [mode, setMode] = useState('traditional');
-  const [levelIndex, setLevelIndex] = useState(0);
+  const [mode, setMode] = useState(initialSession?.mode || 'traditional');
+  const [levelIndex, setLevelIndex] = useState(initialSession?.levelIndex || 0);
   const [saoSaved, setSaoSaved] = useState(() => loadSaoProgress());
 
-  const [puzzle, setPuzzle] = useState({
-    grid: [],
-    placedWords: [],
-    rows: 10,
-    cols: 8,
-    difficulty: 'facil'
-  });
+  const [puzzle, setPuzzle] = useState(
+    initialSession?.puzzle || {
+      grid: [],
+      placedWords: [],
+      rows: 10,
+      cols: 8,
+      difficulty: 'facil'
+    }
+  );
   const [boardKey, setBoardKey] = useState(0);
   const [selectionStart, setSelectionStart] = useState(null);
   const [selectionEnd, setSelectionEnd] = useState(null);
   const [hintCells, setHintCells] = useState([]);
-  const [hintsLeft, setHintsLeft] = useState(2);
+  const [hintsLeft, setHintsLeft] = useState(initialSession ? initialSession.hintsLeft : 2);
   const [hintCooldown, setHintCooldown] = useState(0);
   const [pulseWord, setPulseWord] = useState(null);
   const [shakeError, setShakeError] = useState(false);
   const [burstEvent, setBurstEvent] = useState(null);
-  const [statusBanner, setStatusBanner] = useState('Encuentra las palabras');
-  const [combo, setCombo] = useState(0);
+  const [statusBanner, setStatusBanner] = useState(
+    initialSession?.statusBanner || 'Encuentra las palabras'
+  );
+  const [combo, setCombo] = useState(initialSession?.combo || 0);
 
-  const [totalSeconds, setTotalSeconds] = useState(0);
-  const [levelSeconds, setLevelSeconds] = useState(0);
-  const [maxLevelSeconds, setMaxLevelSeconds] = useState(0);
-  const [hasRevived, setHasRevived] = useState(false);
+  const [totalSeconds, setTotalSeconds] = useState(initialSession?.totalSeconds || 0);
+  const [levelSeconds, setLevelSeconds] = useState(initialSession?.levelSeconds || 0);
+  const [maxLevelSeconds, setMaxLevelSeconds] = useState(initialSession?.maxLevelSeconds || 0);
+  const [hasRevived, setHasRevived] = useState(initialSession?.hasRevived || false);
 
   const [exitModalOpen, setExitModalOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -88,23 +174,86 @@ export default function App() {
   const [playerName, setPlayerName] = useState('');
   const [savingScore, setSavingScore] = useState(false);
 
+  const totalLevels = mode === 'sao' ? 100 : GAME_LEVELS.length;
+  const isFinalLevel = levelIndex >= totalLevels - 1;
+
+  // Refs sincronizadas para popstate, guardado en segundo plano y temporizadores
   const screenRef = useRef(screen);
   const modeRef = useRef(mode);
   const levelIndexRef = useRef(levelIndex);
+  const puzzleRef = useRef(puzzle);
+  const hintsLeftRef = useRef(hintsLeft);
+  const comboRef = useRef(combo);
+  const statusBannerRef = useRef(statusBanner);
   const totalSecondsRef = useRef(totalSeconds);
+  const levelSecondsRef = useRef(levelSeconds);
+  const maxLevelSecondsRef = useRef(maxLevelSeconds);
+  const hasRevivedRef = useRef(hasRevived);
+  const exitModalOpenRef = useRef(exitModalOpen);
+  const isFinalLevelRef = useRef(isFinalLevel);
+
+  const skipPopGuardRef = useRef(false);
+  const skipPopTimerRef = useRef(null);
   const winTimeoutRef = useRef(null);
   const toastTimeoutRef = useRef(null);
+  const restoredNoticeRef = useRef(Boolean(initialSession && initialSession.screen === 'game'));
 
   useEffect(() => { screenRef.current = screen; }, [screen]);
   useEffect(() => { modeRef.current = mode; }, [mode]);
   useEffect(() => { levelIndexRef.current = levelIndex; }, [levelIndex]);
+  useEffect(() => { puzzleRef.current = puzzle; }, [puzzle]);
+  useEffect(() => { hintsLeftRef.current = hintsLeft; }, [hintsLeft]);
+  useEffect(() => { comboRef.current = combo; }, [combo]);
+  useEffect(() => { statusBannerRef.current = statusBanner; }, [statusBanner]);
   useEffect(() => { totalSecondsRef.current = totalSeconds; }, [totalSeconds]);
+  useEffect(() => { levelSecondsRef.current = levelSeconds; }, [levelSeconds]);
+  useEffect(() => { maxLevelSecondsRef.current = maxLevelSeconds; }, [maxLevelSeconds]);
+  useEffect(() => { hasRevivedRef.current = hasRevived; }, [hasRevived]);
+  useEffect(() => { exitModalOpenRef.current = exitModalOpen; }, [exitModalOpen]);
+  useEffect(() => { isFinalLevelRef.current = isFinalLevel; }, [isFinalLevel]);
 
   const showToast = useCallback((msg) => {
     setToastMsg(msg);
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     toastTimeoutRef.current = setTimeout(() => setToastMsg(''), 3000);
   }, []);
+
+  const persistSnapshot = useCallback(() => {
+    const s = screenRef.current;
+    if (s === 'game' || s === 'levelComplete' || s === 'gameOver') {
+      saveActiveSession({
+        screen: s,
+        mode: modeRef.current,
+        levelIndex: levelIndexRef.current,
+        puzzle: puzzleRef.current,
+        hintsLeft: hintsLeftRef.current,
+        combo: comboRef.current,
+        statusBanner: statusBannerRef.current,
+        totalSeconds: totalSecondsRef.current,
+        levelSeconds: levelSecondsRef.current,
+        maxLevelSeconds: maxLevelSecondsRef.current,
+        hasRevived: hasRevivedRef.current
+      });
+    }
+  }, []);
+
+  // Rebobinar el historial hasta el menú (depth 0) sin activar el aviso de salida
+  const rewindHistoryToMenu = useCallback(() => {
+    const depth = window.history.state?.sopaDepth || 0;
+    if (depth > 0) {
+      skipPopGuardRef.current = true;
+      if (skipPopTimerRef.current) clearTimeout(skipPopTimerRef.current);
+      skipPopTimerRef.current = setTimeout(() => {
+        skipPopGuardRef.current = false;
+      }, 400);
+      window.history.go(-depth);
+    }
+  }, []);
+
+  const goBackToMenu = useCallback(() => {
+    setScreen('menu');
+    rewindHistoryToMenu();
+  }, [rewindHistoryToMenu]);
 
   const activeDifficulty =
     screen === 'game' || screen === 'levelComplete' || screen === 'gameOver'
@@ -119,6 +268,110 @@ export default function App() {
     } catch {}
   }, [themeMode, activeDifficulty]);
 
+  // Guardar la partida activa continuamente mientras esté en curso
+  useEffect(() => {
+    if (screen === 'game' || screen === 'levelComplete' || screen === 'gameOver') {
+      saveActiveSession({
+        screen,
+        mode,
+        levelIndex,
+        puzzle,
+        hintsLeft,
+        combo,
+        statusBanner,
+        totalSeconds,
+        levelSeconds,
+        maxLevelSeconds,
+        hasRevived
+      });
+    }
+  }, [
+    screen,
+    mode,
+    levelIndex,
+    puzzle,
+    hintsLeft,
+    combo,
+    statusBanner,
+    totalSeconds,
+    levelSeconds,
+    maxLevelSeconds,
+    hasRevived
+  ]);
+
+  // Avisar brevemente si se retomó una partida tras recarga/cierre en segundo plano
+  useEffect(() => {
+    if (restoredNoticeRef.current) {
+      restoredNoticeRef.current = false;
+      showToast('Partida restaurada');
+    }
+  }, [showToast]);
+
+  // Inicializar pila de historial (depth 0 = menú, depth 1 = subpantalla/partida)
+  // y escuchar gestos o botones físicos de volver en el celular
+  useEffect(() => {
+    const existingDepth = window.history.state?.sopaDepth;
+    if (typeof existingDepth !== 'number') {
+      window.history.replaceState({ sopaScreen: 'menu', sopaDepth: 0 }, '');
+      if (screenRef.current !== 'menu') {
+        window.history.pushState({ sopaScreen: screenRef.current, sopaDepth: 1 }, '');
+      }
+    } else if (existingDepth === 0 && screenRef.current !== 'menu') {
+      window.history.pushState({ sopaScreen: screenRef.current, sopaDepth: 1 }, '');
+    }
+
+    const handlePopState = () => {
+      if (skipPopGuardRef.current) {
+        skipPopGuardRef.current = false;
+        if (skipPopTimerRef.current) {
+          clearTimeout(skipPopTimerRef.current);
+          skipPopTimerRef.current = null;
+        }
+        return;
+      }
+
+      const current = screenRef.current;
+
+      if (current === 'mode' || current === 'scores') {
+        setScreen('menu');
+        return;
+      }
+
+      if (current === 'game') {
+        window.history.pushState({ sopaScreen: 'game', sopaDepth: 1 }, '');
+        setExitModalOpen((prev) => !prev);
+        return;
+      }
+
+      if (current === 'levelComplete') {
+        window.history.pushState({ sopaScreen: 'levelComplete', sopaDepth: 1 }, '');
+        if (isFinalLevelRef.current) {
+          showToast('Ingresá tu nombre y tocá Guardar para terminar');
+        } else {
+          setExitModalOpen((prev) => !prev);
+        }
+        return;
+      }
+
+      if (current === 'gameOver') {
+        if (!hasRevivedRef.current) {
+          window.history.pushState({ sopaScreen: 'gameOver', sopaDepth: 1 }, '');
+          setExitModalOpen((prev) => !prev);
+        } else {
+          clearActiveSession();
+          setScreen('menu');
+        }
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      if (skipPopTimerRef.current) clearTimeout(skipPopTimerRef.current);
+    };
+  }, [showToast]);
+
+  // Firebase, diccionario, red, PWA y guardado al pasar a tareas/segundo plano
   useEffect(() => {
     initFirebase().then((fb) => {
       firebaseRef.current = fb;
@@ -160,33 +413,41 @@ export default function App() {
     window.addEventListener('beforeinstallprompt', handleBeforeInstall);
     window.addEventListener('appinstalled', handleAppInstalled);
 
-    const persistSaoOnLeave = () => {
-      if (
-        modeRef.current === 'sao' &&
-        (screenRef.current === 'game' || screenRef.current === 'levelComplete')
-      ) {
+    const persistOnLeave = () => {
+      persistSnapshot();
+      if (modeRef.current === 'sao' && screenRef.current === 'game') {
         saveSaoProgress(levelIndexRef.current, totalSecondsRef.current);
       }
     };
     const handleVis = () => {
-      if (document.hidden) persistSaoOnLeave();
+      const visible = !document.hidden;
+      setIsAppVisible(visible);
+      if (!visible) persistOnLeave();
     };
-    window.addEventListener('pagehide', persistSaoOnLeave);
-    window.addEventListener('beforeunload', persistSaoOnLeave);
+    const handlePageShow = () => {
+      setIsAppVisible(!document.hidden);
+    };
+
+    window.addEventListener('pagehide', persistOnLeave);
+    window.addEventListener('beforeunload', persistOnLeave);
+    document.addEventListener('freeze', persistOnLeave);
     document.addEventListener('visibilitychange', handleVis);
+    window.addEventListener('pageshow', handlePageShow);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
       window.removeEventListener('appinstalled', handleAppInstalled);
-      window.removeEventListener('pagehide', persistSaoOnLeave);
-      window.removeEventListener('beforeunload', persistSaoOnLeave);
+      window.removeEventListener('pagehide', persistOnLeave);
+      window.removeEventListener('beforeunload', persistOnLeave);
+      document.removeEventListener('freeze', persistOnLeave);
       document.removeEventListener('visibilitychange', handleVis);
+      window.removeEventListener('pageshow', handlePageShow);
       if (winTimeoutRef.current) clearTimeout(winTimeoutRef.current);
       if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     };
-  }, []);
+  }, [persistSnapshot]);
 
   // Reorienta el tablero automáticamente al pasar de escritorio a vista móvil o rotar el teléfono
   useEffect(() => {
@@ -236,25 +497,31 @@ export default function App() {
     return () => clearTimeout(t);
   }, [hintCooldown]);
 
+  // Temporizador principal: se pausa cuando el aviso de salida está abierto o la app está en tareas
   useEffect(() => {
-    if (screen !== 'game' || exitModalOpen) return;
+    if (screen !== 'game' || exitModalOpen || !isAppVisible) return;
 
     const interval = setInterval(() => {
       setTotalSeconds((s) => s + 1);
       if (mode === 'elimination') {
-        setLevelSeconds((prev) => {
-          if (prev <= 1) {
-            sound.playGameOver();
-            setScreen('gameOver');
-            return 0;
+        const next = levelSecondsRef.current - 1;
+        if (next <= 0) {
+          levelSecondsRef.current = 0;
+          setLevelSeconds(0);
+          sound.playGameOver();
+          if ((window.history.state?.sopaDepth || 0) >= 1) {
+            window.history.replaceState({ sopaScreen: 'gameOver', sopaDepth: 1 }, '');
           }
-          return prev - 1;
-        });
+          setScreen('gameOver');
+        } else {
+          levelSecondsRef.current = next;
+          setLevelSeconds(next);
+        }
       }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [screen, mode, exitModalOpen]);
+  }, [screen, mode, exitModalOpen, isAppVisible]);
 
   const startLevel = useCallback(
     (targetMode, targetIndex) => {
@@ -278,12 +545,20 @@ export default function App() {
       setCombo(0);
       setPulseWord(null);
       setBurstEvent(null);
+      setExitModalOpen(false);
       setStatusBanner('Encuentra las palabras');
 
       if (targetMode === 'elimination') {
         const secs = generated.placedWords.length * 12;
+        levelSecondsRef.current = secs;
         setLevelSeconds(secs);
         setMaxLevelSeconds(secs);
+      }
+
+      if ((window.history.state?.sopaDepth || 0) >= 1) {
+        window.history.replaceState({ sopaScreen: 'game', sopaDepth: 1 }, '');
+      } else {
+        window.history.pushState({ sopaScreen: 'game', sopaDepth: 1 }, '');
       }
       setScreen('game');
     },
@@ -319,10 +594,15 @@ export default function App() {
       saveSaoProgress(levelIndex, totalSeconds);
       setSaoSaved({ levelIndex, totalSeconds });
     }
+    clearActiveSession();
     setExitModalOpen(false);
     setSelectionStart(null);
     setSelectionEnd(null);
+    setHintCells([]);
+    setPulseWord(null);
+    setBurstEvent(null);
     setScreen('menu');
+    rewindHistoryToMenu();
   };
 
   const handleResetSao = () => {
@@ -344,9 +624,14 @@ export default function App() {
 
   const handleRevive = () => {
     sound.playHint();
+    const nextSec = levelSecondsRef.current + 30;
+    levelSecondsRef.current = nextSec;
     setHasRevived(true);
-    setLevelSeconds((s) => s + 30);
-    setMaxLevelSeconds((m) => Math.max(m, 30));
+    setLevelSeconds(nextSec);
+    setMaxLevelSeconds((m) => Math.max(m, nextSec));
+    if ((window.history.state?.sopaDepth || 0) >= 1) {
+      window.history.replaceState({ sopaScreen: 'game', sopaDepth: 1 }, '');
+    }
     setScreen('game');
   };
 
@@ -421,7 +706,8 @@ export default function App() {
     setStatusBanner(`¡${matched.word} encontrada!`);
 
     if (mode === 'elimination') {
-      const nextSec = levelSeconds + 5;
+      const nextSec = levelSecondsRef.current + 5;
+      levelSecondsRef.current = nextSec;
       setLevelSeconds(nextSec);
       setMaxLevelSeconds((m) => Math.max(m, nextSec));
     }
@@ -438,6 +724,9 @@ export default function App() {
       }
       winTimeoutRef.current = setTimeout(() => {
         sound.playLevelWin();
+        if ((window.history.state?.sopaDepth || 0) >= 1) {
+          window.history.replaceState({ sopaScreen: 'levelComplete', sopaDepth: 1 }, '');
+        }
         setScreen('levelComplete');
       }, 650);
     }
@@ -460,6 +749,7 @@ export default function App() {
   const handleOpenScores = () => {
     sound.playTap(1);
     setScoreTab('normal');
+    window.history.pushState({ sopaScreen: 'scores', sopaDepth: 1 }, '');
     setScreen('scores');
     loadScores('normal');
   };
@@ -483,9 +773,11 @@ export default function App() {
     if (mode === 'sao') {
       setSaoSaved({ levelIndex: 0, totalSeconds: 0 });
     }
+    clearActiveSession();
     showToast(savedToCloud ? '¡Récord guardado en el ranking!' : 'Récord guardado localmente');
     setPlayerName('');
     setScreen('menu');
+    rewindHistoryToMenu();
   };
 
   const handleShare = async () => {
@@ -527,8 +819,6 @@ export default function App() {
     setThemeMode((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  const totalLevels = mode === 'sao' ? 100 : GAME_LEVELS.length;
-  const isFinalLevel = levelIndex >= totalLevels - 1;
   const foundCount = puzzle.placedWords.filter((w) => w.found).length;
   const accentColor =
     puzzle.difficulty === 'dificil'
@@ -536,6 +826,17 @@ export default function App() {
       : puzzle.difficulty === 'medio'
         ? '#f97316'
         : '#10b981';
+
+  const exitModalDescription =
+    screen === 'gameOver'
+      ? 'Todavía podés revivir (+30s) para seguir jugando. ¿Salir al menú igual?'
+      : screen === 'levelComplete'
+        ? mode === 'sao'
+          ? `El Piso ${levelIndex + 1} ya quedó guardado. Cuando vuelvas vas a continuar en el Piso ${levelIndex + 2}/100.`
+          : 'Si salís ahora, perderás el progreso acumulado de la partida actual.'
+        : mode === 'sao'
+          ? `Tu avance (Piso ${levelIndex + 1}/100) y el tiempo acumulado se guardarán automáticamente.`
+          : 'Si salís ahora, perderás el progreso de la partida actual.';
 
   return (
     <div className="relative w-full min-h-[100dvh] overflow-x-hidden">
@@ -551,6 +852,7 @@ export default function App() {
           canInstall={canInstall}
           onPlay={() => {
             sound.playTap(2);
+            window.history.pushState({ sopaScreen: 'mode', sopaDepth: 1 }, '');
             setScreen('mode');
           }}
           onResumeSao={() => handleSelectMode('sao')}
@@ -572,7 +874,7 @@ export default function App() {
           onResetSao={handleResetSao}
           onBack={() => {
             sound.playTap(0);
-            setScreen('menu');
+            goBackToMenu();
           }}
           onToggleMute={toggleMute}
           onToggleTheme={toggleTheme}
@@ -588,7 +890,7 @@ export default function App() {
           onSwitchTab={handleSwitchScoreTab}
           onGoMenu={() => {
             sound.playTap(0);
-            setScreen('menu');
+            goBackToMenu();
           }}
         />
       )}
@@ -669,13 +971,9 @@ export default function App() {
       {exitModalOpen && (
         <ConfirmModal
           title="¿Salir al Menú?"
-          description={
-            mode === 'sao'
-              ? `Tu avance (Piso ${levelIndex + 1}/100) y el tiempo acumulado se guardarán automáticamente.`
-              : 'Perderás el progreso de la partida actual.'
-          }
+          description={exitModalDescription}
           confirmLabel="Sí, salir"
-          danger={mode !== 'sao'}
+          danger={mode !== 'sao' || screen === 'gameOver'}
           onCancel={() => setExitModalOpen(false)}
           onConfirm={handleGoMenu}
         />

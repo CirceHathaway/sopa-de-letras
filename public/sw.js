@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sopa-letras-v22';
+const CACHE_NAME = 'sopa-letras-v23';
 
 // Archivos estáticos que viven en public/ (raíz en Netlify)
 const ASSETS_TO_CACHE = [
